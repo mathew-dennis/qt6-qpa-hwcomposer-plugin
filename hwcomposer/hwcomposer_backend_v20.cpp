@@ -75,8 +75,15 @@ struct HwcProcs_v20 : public HWC2EventListener
     hwc2_display_t primaryDisplayId;
 };
 
+struct HwcVsyncEvent : public QEvent
+{
+    explicit HwcVsyncEvent(hwc2_display_t display)
+        : QEvent(QEvent::User), display(display) {}
+    hwc2_display_t display;
+};
+
 void hwc2_callback_vsync(HWC2EventListener* listener, int32_t /*sequenceId*/,
-                         hwc2_display_t /*display*/, int64_t /*timestamp*/)
+                         hwc2_display_t display, int64_t /*timestamp*/)
 {
     static int counter = 0;
     ++counter;
@@ -86,7 +93,7 @@ void hwc2_callback_vsync(HWC2EventListener* listener, int32_t /*sequenceId*/,
         QSystrace::end("graphics", "QPA::vsync", "");
 
     QCoreApplication::postEvent(static_cast<const HwcProcs_v20 *>(listener)->backend,
-                                new QEvent(QEvent::User));
+                                new HwcVsyncEvent(display));
 }
 
 void hwc2_callback_hotplug(HWC2EventListener* listener, int32_t sequenceId,
@@ -174,6 +181,7 @@ void HWC2Window::present(HWComposerNativeWindowBuffer *buffer)
     if (m_syncBeforeSet && acquireFenceFd >= 0) {
         sync_wait(acquireFenceFd, -1);
         close(acquireFenceFd);
+        setFenceBufferFd(buffer, -1);
         acquireFenceFd = -1;
     }
 
@@ -181,12 +189,6 @@ void HWC2Window::present(HWComposerNativeWindowBuffer *buffer)
                                                     &numRequests);
     if (error != HWC2_ERROR_NONE && error != HWC2_ERROR_HAS_CHANGES) {
         qDebug("prepare: validate failed for display %d: %d", displayId, error);
-        return;
-    }
-
-    if (numTypes || numRequests) {
-        qDebug("prepare: validate required changes for display %d: %d",
-               displayId, error);
         return;
     }
 
@@ -228,6 +230,9 @@ HwComposerBackend_v20::HwComposerBackend_v20(hw_module_t *hwc_module, void *libm
     , hwc2_device(NULL)
     , hwc2_primary_display(NULL)
     , m_displayOff(true)
+    , m_vsyncDisplayId(0)
+    , m_hasVsyncDisplay(false)
+    , m_vsyncReceived(false)
 {
     procs = new HwcProcs_v20();
     procs->on_vsync_received = hwc2_callback_vsync;
@@ -262,7 +267,7 @@ HwComposerBackend_v20::HwComposerBackend_v20(hw_module_t *hwc_module, void *libm
 
 HwComposerBackend_v20::~HwComposerBackend_v20()
 {
-    hwc2_compat_display_set_vsync_enabled(hwc2_primary_display, HWC2_VSYNC_DISABLE);
+    disableActiveVsync();
 
     hwc2_compat_display_set_power_mode(hwc2_primary_display, HWC2_POWER_MODE_OFF);
 
@@ -356,21 +361,25 @@ HwComposerBackend_v20::sleepDisplay(bool sleep)
 {
     m_displayOff = sleep;
     if (sleep) {
-        // Stop the timer so we don't end up calling into eventControl after the
-        // screen has been turned off. Doing so leads to logcat errors being
-        // logged.
-        m_vsyncTimeout.stop();
-        hwc2_compat_display_set_vsync_enabled(hwc2_primary_display, HWC2_VSYNC_DISABLE);
+        // Stop VSync on the primary display before powering it off; if an
+        // external display is active, armVsync() switches VSync over to it.
+        if (m_hasVsyncDisplay && m_vsyncDisplayId == primaryDisplayId())
+            disableActiveVsync();
 
         hwc2_compat_display_set_power_mode(hwc2_primary_display, HWC2_POWER_MODE_OFF);
+
+        // Re-arm VSync on an active external display, or flush queued updates
+        // immediately if no display can drive VSync.
+        if (!m_pendingUpdate.isEmpty() && !armVsync()
+            && !m_deliverUpdateTimeout.isActive()) {
+            m_deliverUpdateTimeout.start(0, this);
+        }
     } else {
         hwc2_compat_display_set_power_mode(hwc2_primary_display, HWC2_POWER_MODE_ON);
 
         // If we have pending updates, make sure those start happening now..
-        if (m_pendingUpdate.size()) {
-            hwc2_compat_display_set_vsync_enabled(hwc2_primary_display, HWC2_VSYNC_ENABLE);
-            m_vsyncTimeout.start(50, this);
-        }
+        if (!m_pendingUpdate.isEmpty())
+            armVsync();
     }
 }
 
@@ -403,6 +412,60 @@ hwc2_compat_display_t *HwComposerBackend_v20::displayForId(uint64_t displayId)
     if (display)
         hwc2_displays.insert(displayId, display);
     return display;
+}
+
+bool HwComposerBackend_v20::selectVsyncDisplayId(uint64_t *displayId) const
+{
+    const uint64_t primaryId = primaryDisplayId();
+    if (!m_displayOff && m_connectedDisplays.contains(primaryId)) {
+        *displayId = primaryId;
+        return true;
+    }
+    for (uint64_t id : m_connectedDisplays) {
+        if (id == primaryId || m_sleepingDisplays.contains(id)
+            || m_noVsyncDisplays.contains(id)) {
+            continue;
+        }
+        *displayId = id;
+        return true;
+    }
+    return false;
+}
+
+void HwComposerBackend_v20::disableActiveVsync()
+{
+    m_vsyncTimeout.stop();
+    if (!m_hasVsyncDisplay)
+        return;
+    if (m_connectedDisplays.contains(m_vsyncDisplayId)) {
+        if (hwc2_compat_display_t *dpy = displayForId(m_vsyncDisplayId))
+            hwc2_compat_display_set_vsync_enabled(dpy, HWC2_VSYNC_DISABLE);
+    }
+    m_hasVsyncDisplay = false;
+}
+
+bool HwComposerBackend_v20::armVsync()
+{
+    uint64_t targetId = 0;
+    if (!selectVsyncDisplayId(&targetId)) {
+        disableActiveVsync();
+        return false;
+    }
+    hwc2_compat_display_t *dpy = displayForId(targetId);
+    if (!dpy) {
+        disableActiveVsync();
+        return false;
+    }
+    if (m_hasVsyncDisplay && m_vsyncDisplayId != targetId)
+        disableActiveVsync();
+    if (!m_hasVsyncDisplay) {
+        hwc2_compat_display_set_vsync_enabled(dpy, HWC2_VSYNC_ENABLE);
+        m_vsyncDisplayId = targetId;
+        m_hasVsyncDisplay = true;
+        m_vsyncReceived = false;
+    }
+    m_vsyncTimeout.start(50, this);
+    return true;
 }
 
 bool
@@ -456,10 +519,23 @@ void HwComposerBackend_v20::setPowerStateForDisplay(uint64_t displayId, bool on)
         return;
     }
 
+    if (on) {
+        m_sleepingDisplays.remove(displayId);
+    } else {
+        m_sleepingDisplays.insert(displayId);
+        if (m_hasVsyncDisplay && m_vsyncDisplayId == displayId)
+            disableActiveVsync();
+    }
+
     hwc2_compat_display_t *display = displayForId(displayId);
     if (display)
         hwc2_compat_display_set_power_mode(
             display, on ? HWC2_POWER_MODE_ON : HWC2_POWER_MODE_OFF);
+
+    if (!m_pendingUpdate.isEmpty() && !armVsync()
+        && !m_deliverUpdateTimeout.isActive()) {
+        m_deliverUpdateTimeout.start(0, this);
+    }
 }
 
 void HwComposerBackend_v20::setHotplugCallback(HotplugCallback callback)
@@ -475,8 +551,19 @@ QList<uint64_t> HwComposerBackend_v20::connectedDisplayIds() const
 void HwComposerBackend_v20::timerEvent(QTimerEvent *e)
 {
     if (e->timerId() == m_vsyncTimeout.timerId()) {
-        hwc2_compat_display_set_vsync_enabled(hwc2_primary_display, HWC2_VSYNC_DISABLE);
-        m_vsyncTimeout.stop();
+        const bool externalTimedOut = m_hasVsyncDisplay
+            && m_vsyncDisplayId != primaryDisplayId()
+            && !m_vsyncReceived
+            && !m_deliverUpdateTimeout.isActive()
+            && !m_pendingUpdate.isEmpty();
+        const uint64_t timedOutDisplayId = m_vsyncDisplayId;
+        disableActiveVsync();
+        if (externalTimedOut) {
+            qWarning("QPA-HWC: external display %llu did not emit VSync; "
+                     "falling back to timer updates",
+                     static_cast<unsigned long long>(timedOutDisplayId));
+            m_noVsyncDisplays.insert(timedOutDisplayId);
+        }
         // When waking up, we might get here as a result of requesting vsync events
         // before the hwc is up and running. If we're timing out while still waiting
         // for vsync to occur, trigger the update so we don't block the UI.
@@ -491,6 +578,9 @@ void HwComposerBackend_v20::timerEvent(QTimerEvent *e)
 bool HwComposerBackend_v20::event(QEvent *e)
 {
     if (e->type() == QEvent::User) {
+        HwcVsyncEvent *ve = static_cast<HwcVsyncEvent *>(e);
+        if (m_hasVsyncDisplay && ve->display == m_vsyncDisplayId)
+            m_vsyncReceived = true;
         static int idleTime = qBound(2, qgetenv("QPA_HWC_IDLE_TIME").toInt(), 100);
         if (!m_deliverUpdateTimeout.isActive())
             m_deliverUpdateTimeout.start(idleTime, this);
@@ -522,16 +612,12 @@ void HwComposerBackend_v20::handleVSyncEvent()
 
 bool HwComposerBackend_v20::requestUpdate(QEglFSWindow *window)
 {
-    // If the display is off, do updates via the normal Qt-based timer.
-    if (m_displayOff)
+    // Drive updates from the primary display's VSync when on, or from an
+    // active external display's VSync when primary is off; fall back to Qt's
+    // timer only when no display can supply VSync.
+    if (!armVsync())
         return false;
 
-    if (m_vsyncTimeout.isActive()) {
-        m_vsyncTimeout.stop();
-    } else {
-        hwc2_compat_display_set_vsync_enabled(hwc2_primary_display, HWC2_VSYNC_ENABLE);
-    }
-    m_vsyncTimeout.start(50, this);
     if (!m_pendingUpdate.contains(window->window()))
         m_pendingUpdate.append(window->window());
     return true;
@@ -554,6 +640,15 @@ void HwComposerBackend_v20::onHotplugReceived(int32_t /*sequenceId*/,
             m_connectedDisplays.insert(display);
         } else {
             m_connectedDisplays.remove(display);
+            m_sleepingDisplays.remove(display);
+            m_noVsyncDisplays.remove(display);
+            if (m_hasVsyncDisplay && m_vsyncDisplayId == display) {
+                disableActiveVsync();
+                if (!m_pendingUpdate.isEmpty() && !armVsync()
+                    && !m_deliverUpdateTimeout.isActive()) {
+                    m_deliverUpdateTimeout.start(0, this);
+                }
+            }
             // The display and its layers no longer exist; make sure the
             // windows that used them never touch them again (including
             // when they are destroyed later).

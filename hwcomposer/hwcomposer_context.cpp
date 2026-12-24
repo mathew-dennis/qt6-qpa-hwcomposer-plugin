@@ -142,10 +142,16 @@ qreal HwComposerContext::refreshRate(uint64_t displayId) const
 
 void HwComposerContext::setDisplayPowerState(uint64_t displayId, bool on)
 {
-    if (displayId == m_primaryDisplayId)
+    if (displayId == m_primaryDisplayId) {
         sleepDisplay(!on);
+        return;
+    }
+
+    if (on)
+        m_sleepingDisplays.remove(displayId);
     else
-        backend->setPowerStateForDisplay(displayId, on);
+        m_sleepingDisplays.insert(displayId);
+    backend->setPowerStateForDisplay(displayId, on);
 }
 
 uint64_t HwComposerContext::primaryDisplayId() const
@@ -216,6 +222,7 @@ EGLNativeWindowType HwComposerContext::createNativeWindow(const QSurfaceFormat &
 void HwComposerContext::forgetDisplayWindows(uint64_t displayId)
 {
     m_windowDisplays.remove(displayId);
+    m_sleepingDisplays.remove(displayId);
     for (auto it = m_windowToDisplay.begin(); it != m_windowToDisplay.end();) {
         if (it.value() == displayId)
             it = m_windowToDisplay.erase(it);
@@ -235,14 +242,16 @@ void HwComposerContext::destroyNativeWindow(EGLNativeWindowType window)
 
 void HwComposerContext::swapToWindow(QEglFSContext *context, QPlatformSurface *surface)
 {
-    // display_off tracks the primary display only; windows on external
-    // displays keep presenting while it is off.
-    if (display_off) {
+    // Windows on active external displays keep presenting while the primary
+    // display is off; skip swaps only for displays that are powered off.
+    if (display_off || !m_sleepingDisplays.isEmpty()) {
         // winId() is WId(m_window); cast back (integer or pointer type).
         const EGLNativeWindowType nativeWindow =
             (EGLNativeWindowType)static_cast<QEglFSWindow *>(surface)->winId();
-        if (m_windowToDisplay.value(nativeWindow, m_primaryDisplayId)
-            == m_primaryDisplayId) {
+        const uint64_t displayId =
+            m_windowToDisplay.value(nativeWindow, m_primaryDisplayId);
+        if ((displayId == m_primaryDisplayId && display_off)
+            || m_sleepingDisplays.contains(displayId)) {
             qWarning("Swap requested while display is off");
             return;
         }
@@ -255,6 +264,9 @@ void HwComposerContext::swapToWindow(QEglFSContext *context, QPlatformSurface *s
 
 void HwComposerContext::sleepDisplay(bool sleep)
 {
+    if (display_off == sleep)
+        return;
+
 	struct udev_device *udevDevice = udev_device_new_from_syspath(
         udevInstance, "/sys/class/leds/lcd-backlight");
     if (sleep) {

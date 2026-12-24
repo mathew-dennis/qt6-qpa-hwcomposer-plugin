@@ -122,6 +122,7 @@ private:
     struct udev *udevInstance;
     int restoreBrightness = 0;
     QSet<uint64_t> m_windowDisplays;
+    QSet<uint64_t> m_sleepingDisplays;
     QHash<EGLNativeWindowType, uint64_t> m_windowToDisplay;
 };
 

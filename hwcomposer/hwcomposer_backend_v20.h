@@ -95,14 +95,23 @@ public:
 
 private:
     hwc2_compat_display_t *displayForId(uint64_t displayId);
+    bool selectVsyncDisplayId(uint64_t *displayId) const;
+    bool armVsync();
+    void disableActiveVsync();
+
     hwc2_compat_device_t* hwc2_device;
     hwc2_compat_display_t* hwc2_primary_display;
     QHash<uint64_t, hwc2_compat_display_t *> hwc2_displays;
     QSet<uint64_t> m_connectedDisplays;
+    QSet<uint64_t> m_sleepingDisplays;
+    QSet<uint64_t> m_noVsyncDisplays;
     QMultiHash<uint64_t, HWC2Window *> m_windows;
     HotplugCallback m_hotplugCallback;
 
     bool m_displayOff;
+    uint64_t m_vsyncDisplayId;
+    bool m_hasVsyncDisplay;
+    bool m_vsyncReceived;
     QBasicTimer m_deliverUpdateTimeout;
     QBasicTimer m_vsyncTimeout;
     QList<QPointer<QWindow>> m_pendingUpdate;
